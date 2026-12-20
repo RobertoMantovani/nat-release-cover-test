@@ -1,0 +1,81 @@
+name: Compare pre-release and regular release
+on:
+  push:
+    paths:
+      - '.github/workflows/compare-release.yml'
+permissions:
+  contents: write
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Controlled image and API comparison
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -u - <<'PY' | tee "$GITHUB_STEP_SUMMARY"
+          import functools,json,os,struct,subprocess,threading,time,urllib.request,urllib.parse,zlib
+          from pathlib import Path
+          from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+          repo=os.environ['GITHUB_REPOSITORY']
+          assets={'pre':('v0.0.1-test','pre-direct.png','pre-embed.png'),'ordinary':('v0.0.2-control','ordinary-direct.png','ordinary-embed.png')}
+          def curl(*a): return subprocess.check_output(['curl','-fsS','--max-time','15',*a])
+          def then(t,d): return struct.pack('!I',len(d))+t+d+struct.pack('!I',zlib.crc32(t+d))
+          for i,n in enumerate((n for _,a,b in assets.values() for n in (a,b)),1):
+              w,h=480,270
+              pixels=b''.join(b'\0'+bytes([20,20+i*10,50])*w for j in range(h))
+              Path(n).write_bytes(bytes.fromhex('89504e470d0a1a0a')+then(b'IHDR',struct.pack('!2I5B',w,h,8,2,0,0,0))+then(b'IDAT',zlib.compress(pixels))+then(b'IEND',b''))
+          pre,pre_d,pre_e=assets['pre']; normal,norm_d,norm_e=assets['ordinary']
+          subprocess.run(['gh','release','upload',pre,pre_d,pre_e,'--repo',repo],check=True)
+          subprocess.run(['gh','release','create',normal,norm_d,norm_e,'--repo',repo,'--target',os.environ['GITHUB_SHA'],'--title','Neutral ordinary release control','--notes','Isolated technical control. Synthetic images only.','--latest=false'],check=True)
+          api='https://api.github.com/repos/'+repo+'/releases/'
+          root='https://github.com/'+repo+'/releases/download/'
+          headers=['-H','Accept: application/vnd.github+json','-H','X-GitHub-Api-Version: 2026-03-10']
+          def get(url,path,extra):
+              raw=curl(*headers,*extra,'-D',path,url)
+              hs=[l for l in Path(path).read_text().splitlines() if l.lower().startswith(('http/','age:','date:','cache-control:','x-cache:','etag:'))]
+              return json.loads(raw),'; '.join(hs)
+          ids={}
+          def tally(label,full=False):
+              for key,(tag, a,b) in assets.items():
+                  tagurl=api+'tags/'+tag
+                  for mode,extra,tail in [('canonical',[],'')] + ([('fresh',['-H','Cache-Control: no-cache','-H','Pragma: no-cache'],'?probe='+str(time.time_ns()))] if full else []):
+                      j,h=get(tagurl+tail,'headers-'+key+'.txt',extra)
+                      arr=[(x['name'],x['download_count']) for x in j['assets'] if x['name'] in (a,b)]
+                      for x in j['assets']:
+                          if x['name'] in (a,b): ids[x['name']]=x['id']
+                      print('COUNTS',label,key,'prerelease='+str(j['prerelease']),mode,arr,'|',h,flush=True)
+                  if full:
+                      for name in (a,b):
+                          j,h=get(api+'assets/'+str(ids[name])+'?probe='+str(time.time_ns()),'single.txt',['-H','Cache-Control: no-cache'])
+                          print('ASSET-API',key,name,j['download_count'],'|',h,flush=True)
+          tally('baseline',True)
+          class Page(BaseHTTPRequestHandler):
+              def log_message(self,*a): pass
+              def do_GET(self):
+                  key=urllib.parse.urlsplit(self.path).path[1:]
+                  if key not in assets: self.send_error(404);return
+                  tag,a,b=assets[key]
+                  body=('<!doctype html><meta charset=utf-8><title>demo</title><img alt="fixture" src="'+root+tag+'/'+b+'"><script>addEventListener("load",()=>{const i=document.querySelector("img");document.title="render-"+i.naturalWidth+"x"+i.naturalHeight;});</script>').encode()
+                  self.send_response(200);self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Length',str(len(body)));self.send_header('Content-Type','text/html');self.end_headers();self.wfile.write(body)
+          server=ThreadingHTTPServer(('127.0.0.1',0),Page);threading.Thread(target=server.serve_forever,daemon=True).start()
+          from concurrent.futures import ThreadPoolExecutor
+          def embed(key):
+              from tempfile import TemporaryDirectory
+              with TemporaryDirectory() as prof:
+                  p=subprocess.run(['google-chrome','--headless=new','--no-sandbox','--disable-dev-shm-usage','--user-data-dir='+prof,'--dump-dom',f'http://127.0.0.1:{server.server_port}/{key}'],text=True,capture_output=True,timeout=22)
+                  rendered='render-480x270' in p.stdout
+                  print('EMBED',key,'displayed=',rendered,'exit=',p.returncode,flush=True)
+          with ThreadPoolExecutor(2) as pool: list(pool.map(embed,assets))
+          server.shutdown()
+          for key,(tag,n,_) in assets.items():
+              raw=curl('-L','-D','req-'+key+'.txt',root+tag+'/'+n)
+              assert raw==Path(n).read_bytes()
+              chain=[l for l in Path('req-'+key+'.txt').read_text().splitlines() if l.lower().startswith(('http/','content-type:','cache-control:','age:'))]
+              print('DIRECT',key,n,len(raw),'byte-for-byte OK',chain,flush=True)
+          for i in (0,15,30):
+              if i:time.sleep(15)
+              tally('after-'+str(i)+'s',i in (0,30))
+          PY
