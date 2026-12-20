@@ -1,0 +1,91 @@
+name: Check neutral download control
+on:
+  push:
+    paths:
+      - '.github/workflows/check-control.yml'
+permissions:
+  contents: read
+jobs:
+  browsers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Browser observations and anonymous API counts
+        shell: bash
+        run: |
+          python3 -u - <<'PY' | tee "$GITHUB_STEP_SUMMARY"
+          import json,os,shutil,socket,subprocess,threading,time,urllib.request,urllib.parse
+          from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+          repo=os.environ['GITHUB_REPOSITORY']
+          rel='https://github.com/'+repo+'/releases/download/v0.0.1-test/'
+          api='https://api.github.com/repos/'+repo+'/releases/tags/v0.0.1-test'
+          def request(url,method='GET',data=None):
+              h={'User-Agent':'neutral-release-browser-test','Accept':'application/json','Cache-Control':'no-cache'}
+              if data is not None: h['Content-Type']='application/json'
+              with urllib.request.urlopen(urllib.request.Request(url,method=method,headers=h,data=None if data is None else json.dumps(data).encode()),timeout=18) as res:
+                  return json.load(res)
+          def tally(label):
+              try:
+                  j=request(api+'?check='+str(time.time_ns()))
+                  print(label,sorted((x['name'],x['download_count']) for x in j['assets']),flush=True)
+              except Exception as e: print('API error',label,type(e).__name__,flush=True)
+          class Web(BaseHTTPRequestHandler):
+              def log_message(self,*a): pass
+              def do_GET(self):
+                  n=urllib.parse.urlsplit(self.path).path.strip('/')
+                  img='<img alt="Demo" width="480" height="270" style="max-width:100%;height:auto" src="'+rel+'demo-'+n+'.png">' if n in ('1','2','3') else ''
+                  body=('<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">'+img).encode()
+                  self.send_response(200);self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Length',str(len(body)));self.send_header('Content-Type','text/html');self.end_headers();self.wfile.write(body)
+          server=ThreadingHTTPServer(('127.0.0.1',0),Web);threading.Thread(target=server.serve_forever,daemon=True).start()
+          base='http://127.0.0.1:'+str(server.server_port)
+          def run(browser,driver,opts,plan):
+              path=shutil.which(driver)
+              if not path and browser=='MicrosoftEdge' and os.environ.get('EDGEWEBDRIVER'):
+                  path=shutil.which(os.path.join(os.environ['EDGEWEBDRIVER'],'msedgedriver'))
+              if not path:
+                  print('browser driver unavailable:',browser,flush=True);return
+              with socket.socket() as sock:
+                  sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+              proc=subprocess.Popen([path,'--port='+str(port)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              root='http://127.0.0.1:'+str(port)
+              session=None
+              try:
+                  for _ in range(25):
+                      try: request(root+'/status');break
+                      except OSError: time.sleep(.2)
+                  z=request(root+'/session','POST',{'capabilities':{'alwaysMatch':dict(browserName=browser,**opts)}})['value']
+                  session=root+'/session/'+z['sessionId']
+                  print('browser',browser,z.get('capabilities',{}).get('browserVersion'),flush=True)
+                  request(session+'/timeouts','POST',{'pageLoad':12000})
+                  for label,target in plan:
+                      request(session+('/refresh' if target=='refresh' else '/url'),'POST',{} if target=='refresh' else {'url':base+target})
+                      state=request(session+'/execute/sync','POST',{'script':'return Array.from(document.images).map(i=>[i.complete,i.naturalWidth,i.naturalHeight,Math.round(i.getBoundingClientRect().width)])','args':[]})['value']
+                      print('render',label,state,flush=True)
+                      if target!='/blank': tally(label)
+              except Exception as e: print('browser error',browser,type(e).__name__,str(e)[:150],flush=True)
+              finally:
+                  if session:
+                      try: request(session,'DELETE')
+                      except Exception: pass
+                  proc.terminate()
+                  try: proc.wait(timeout=4)
+                  except subprocess.TimeoutExpired: proc.kill();proc.wait()
+          chrome={'goog:chromeOptions':{'args':['--headless=new','--no-sandbox','--disable-dev-shm-usage']}}
+          edge={'ms:edgeOptions':{'args':['--headless=new','--no-sandbox','--disable-dev-shm-usage']}}
+          firefox={'moz:firefoxOptions':{'args':['-headless']}}
+          tally('baseline')
+          run('chrome','chromedriver',chrome,[('cold chrome 1','/1'),('away','/blank'),('warm chrome 1','/1?warm=1'),('reload chrome 1','refresh')])
+          run('chrome','chromedriver',{'goog:chromeOptions':dict(chrome['goog:chromeOptions'],mobileEmulation={'deviceMetrics':{'width':390,'height':844,'pixelRatio':3,'mobile':True,'touch':True}})},[('mobile emulation 3','/3')])
+          if os.path.exists(os.environ['GITHUB_STEP_SUMMARY']): pass
+          tally('after embeds, before explicit GET')
+          for i in (2,):
+              raw=subprocess.check_output(['curl','-sSL','--max-time','15','-D','-','-o','/dev/null',rel+'demo-'+str(i)+'.png']).decode(errors='replace')
+              for line in raw.splitlines():
+                  if line.startswith('HTTP/'):print('header probe',line)
+                  if line.lower().startswith(('cache-control:','content-type:')):print(line)
+                  if line.lower().startswith('set-cookie:'):print('Set-Cookie present, value omitted')
+                  if line.lower().startswith('location:'):print('redirect host:',urllib.parse.urlsplit(line.split(':',1)[1].strip()).hostname)
+          for _ in range(3):
+              time.sleep(12);tally('after explicit GET')
+          server.shutdown()
+          PY
