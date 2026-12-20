@@ -4,7 +4,7 @@ on:
     paths:
       - '.github/workflows/compare-release.yml'
 permissions:
-  contents: write
+  contents: read
 jobs:
   compare:
     runs-on: ubuntu-latest
@@ -28,13 +28,11 @@ jobs:
               pixels=b''.join(b'\0'+bytes([20,20+i*10,50])*w for j in range(h))
               Path(n).write_bytes(bytes.fromhex('89504e470d0a1a0a')+then(b'IHDR',struct.pack('!2I5B',w,h,8,2,0,0,0))+then(b'IDAT',zlib.compress(pixels))+then(b'IEND',b''))
           pre,pre_d,pre_e=assets['pre']; normal,norm_d,norm_e=assets['ordinary']
-          subprocess.run(['gh','release','upload',pre,pre_d,pre_e,'--repo',repo],check=True)
-          subprocess.run(['gh','release','create',normal,norm_d,norm_e,'--repo',repo,'--target',os.environ['GITHUB_SHA'],'--title','Neutral ordinary release control','--notes','Isolated technical control. Synthetic images only.','--latest=false'],check=True)
           api='https://api.github.com/repos/'+repo+'/releases/'
           root='https://github.com/'+repo+'/releases/download/'
           headers=['-H','Accept: application/vnd.github+json','-H','X-GitHub-Api-Version: 2026-03-10']
           def get(url,path,extra):
-              raw=curl(*headers,*extra,'-D',path,url)
+              raw=curl(*headers,'-H','Authorization: Bearer '+os.environ['GH_TOKEN'],*extra,'-D',path,url)
               hs=[l for l in Path(path).read_text().splitlines() if l.lower().startswith(('http/','age:','date:','cache-control:','x-cache:','etag:'))]
               return json.loads(raw),'; '.join(hs)
           ids={}
